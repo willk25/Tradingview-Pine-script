@@ -1,0 +1,195 @@
+//@version=6
+// PORTFOLIO SETUP INSTRUCTIONS:
+// 1. Open the LONG symbol chart (e.g., BINANCE:SOLUSDT)
+// 2. Add this strategy with STRATEGY_MODE = "Long"
+// 3. Open the SHORT symbol chart (e.g., BINANCE:ETHUSDT) in a new tab
+// 4. Add this same strategy with STRATEGY_MODE = "Short"
+// 5. Use the SAME TRADE_ID on both instances
+// 6. Both strategies will coordinate via spread tracking
+// 7. View combined results in TradingView's Strategy Tester Portfolio view
+
+strategy(
+    title="Grok Pairs Trading Engine",
+    overlay=false,
+    initial_capital=100000,
+    default_qty_type=strategy.percent_of_equity,
+    default_qty_value=50,
+    pyramiding=0,
+    commission_type=strategy.commission.percent,
+    commission_value=0.1
+)
+
+// ===== STRATEGY MODE =====
+// Set this to "Long" when running on the long symbol chart, "Short" when running on the short symbol chart
+strategyMode = input.string("Long", "STRATEGY_MODE", options=["Long", "Short"], tooltip="Long: run on long symbol chart | Short: run on short symbol chart")
+
+// ===== GROK TRADE INPUTS =====
+// Format: [Long_leg]_[Short_leg]_[date]
+tradeID = input.string("SOL_ETH_2026W03", "TRADE_ID", tooltip="Format: LONG_SHORT_DATE | MUST MATCH on both strategy instances")
+
+// Format: [EXCHANGE]:[Pair_w/_Stable]
+longSymbol  = input.symbol("BINANCE:SOLUSDT", "LONG_SYMBOL", tooltip="Long leg of the pair")
+shortSymbol = input.symbol("BINANCE:ETHUSDT", "SHORT_SYMBOL", tooltip="Short leg of the pair")
+
+// Spread targets
+targetPct = input.float(8.0, "TARGET_SPREAD_PCT", step=0.1, tooltip="Exit when spread reaches this %")
+stopPct   = input.float(-4.0, "STOP_SPREAD_PCT", step=0.1, tooltip="Exit when spread falls to this %")
+maxHold   = input.int(7, "MAX_HOLD_DAYS", minval=1, tooltip="Maximum days to hold position")
+
+// Trade control
+enableTrade = input.bool(true, "ENABLE_TRADE", tooltip="Set to true to execute trade")
+
+// ===== POSITION SIZING =====
+longAllocation  = input.float(50.0, "Long Leg %", minval=0, maxval=100, step=5, group="Position Sizing")
+shortAllocation = input.float(50.0, "Short Leg %", minval=0, maxval=100, step=5, group="Position Sizing")
+
+// ===== FETCH PRICE DATA =====
+longPx  = request.security(longSymbol, timeframe.period, close, lookahead=barmerge.lookahead_off)
+shortPx = request.security(shortSymbol, timeframe.period, close, lookahead=barmerge.lookahead_off)
+
+// Calculate spread ratio
+spread = longPx / shortPx
+
+// ===== TRADE STATE MANAGEMENT =====
+var float entrySpread = na
+var int entryBar = na
+var bool tradeExecuted = false
+
+// Reset trade flag on new week
+if ta.change(time("W")) != 0
+    tradeExecuted := false
+    entrySpread := na
+    entryBar := na
+
+// ===== ENTRY LOGIC =====
+// Only execute trades on realtime/forward bars, not historical bars
+canEnter = enableTrade and barstate.isrealtime and not tradeExecuted and strategy.position_size == 0 and not na(longPx) and not na(shortPx)
+
+if canEnter
+    // Enter position based on strategy mode
+    // Long mode: go long on the long symbol chart
+    // Short mode: go short on the short symbol chart
+    if strategyMode == "Long"
+        // Calculate quantity based on percentage of equity
+        longQty = (longAllocation / 100.0) * strategy.equity / close
+        strategy.entry("LONG_" + tradeID, strategy.long, qty=longQty, comment="Long " + str.tostring(longSymbol))
+    else
+        // Calculate quantity based on percentage of equity
+        shortQty = (shortAllocation / 100.0) * strategy.equity / close
+        strategy.entry("SHORT_" + tradeID, strategy.short, qty=shortQty, comment="Short " + str.tostring(shortSymbol))
+    
+    // Store entry data
+    entrySpread := spread
+    entryBar := bar_index
+    tradeExecuted := true
+
+// ===== EXIT LOGIC =====
+inPosition = strategy.position_size != 0
+
+// Only execute exits on realtime/forward bars for consistency with entry logic
+if inPosition and barstate.isrealtime and not na(entrySpread) and not na(spread)
+    // Calculate spread change percentage
+    spreadChange = ((spread - entrySpread) / entrySpread) * 100
+    
+    // Calculate bars held
+    barsHeld = bar_index - entryBar
+    
+    // Convert bars to days based on timeframe
+    // Get timeframe in minutes
+    tfMinutes = timeframe.in_seconds(timeframe.period) / 60
+    daysHeld = (barsHeld * tfMinutes) / (24 * 60)
+    
+    // Exit conditions
+    hitTarget = spreadChange >= targetPct
+    hitStop   = spreadChange <= stopPct
+    maxHoldReached = daysHeld >= maxHold
+    
+    exitCondition = hitTarget or hitStop or maxHoldReached
+    
+    // Determine exit reason
+    exitReason = hitTarget ? "Target Hit" : 
+                 hitStop ? "Stop Hit" : 
+                 maxHoldReached ? "Max Hold" : ""
+    
+    if exitCondition
+        // Close position based on strategy mode
+        if strategyMode == "Long"
+            strategy.close("LONG_" + tradeID, comment=exitReason)
+        else
+            strategy.close("SHORT_" + tradeID, comment=exitReason)
+        // Reset entry data after exit
+        entrySpread := na
+        entryBar := na
+
+// ===== VISUALIZATION =====
+// Plot spread ratio
+plot(spread, "Current Spread", color=color.new(color.blue, 0), linewidth=2)
+
+// Plot entry spread level
+plot(inPosition ? entrySpread : na, "Entry Spread", color=color.new(color.white, 0), style=plot.style_circles, linewidth=1)
+
+// Plot target and stop levels
+targetLevel = inPosition and not na(entrySpread) ? entrySpread * (1 + targetPct/100) : na
+stopLevel   = inPosition and not na(entrySpread) ? entrySpread * (1 + stopPct/100) : na
+
+plot(targetLevel, "Target Level", color=color.new(color.green, 0), style=plot.style_linebr)
+plot(stopLevel, "Stop Level", color=color.new(color.red, 0), style=plot.style_linebr)
+
+// ===== INFO TABLE =====
+var table infoTable = table.new(position.top_right, 2, 8, border_color=color.gray, border_width=1)
+
+if barstate.islast
+    // Header
+    table.cell(infoTable, 0, 0, "Grok Pairs Engine", text_color=color.white, bgcolor=color.new(color.blue, 70), text_size=size.normal)
+    table.merge_cells(infoTable, 0, 0, 1, 0)
+    
+    // Trade info
+    table.cell(infoTable, 0, 1, "Trade ID:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+    table.cell(infoTable, 1, 1, tradeID, text_color=color.white, bgcolor=color.new(color.black, 80), text_size=size.small)
+    
+    table.cell(infoTable, 0, 2, "Status:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+    statusText = inPosition ? "IN TRADE" : tradeExecuted ? "CLOSED" : "WAITING"
+    statusColor = inPosition ? color.yellow : tradeExecuted ? color.gray : color.white
+    table.cell(infoTable, 1, 2, statusText, text_color=statusColor, bgcolor=color.new(color.black, 80), text_size=size.small)
+    
+    table.cell(infoTable, 0, 3, "Spread:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+    table.cell(infoTable, 1, 3, str.tostring(spread, "#.####"), text_color=color.white, bgcolor=color.new(color.black, 80), text_size=size.small)
+    
+    if inPosition and not na(entrySpread) and not na(spread)
+        spreadPnL = ((spread - entrySpread) / entrySpread) * 100
+        table.cell(infoTable, 0, 4, "Spread P&L:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+        pnlColor = spreadPnL >= 0 ? color.green : color.red
+        table.cell(infoTable, 1, 4, str.tostring(spreadPnL, "#.##") + "%", text_color=pnlColor, bgcolor=color.new(color.black, 80), text_size=size.small)
+        
+        // Calculate days held properly
+        barsHeld = bar_index - entryBar
+        tfMinutes = timeframe.in_seconds(timeframe.period) / 60
+        daysHeld = (barsHeld * tfMinutes) / (24 * 60)
+        table.cell(infoTable, 0, 5, "Days Held:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+        table.cell(infoTable, 1, 5, str.tostring(daysHeld, "#.##"), text_color=color.white, bgcolor=color.new(color.black, 80), text_size=size.small)
+    
+    table.cell(infoTable, 0, 6, "Target:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+    table.cell(infoTable, 1, 6, str.tostring(targetPct, "#.#") + "%", text_color=color.green, bgcolor=color.new(color.black, 80), text_size=size.small)
+    
+    table.cell(infoTable, 0, 7, "Stop:", text_color=color.gray, bgcolor=color.new(color.black, 80), text_size=size.small)
+    table.cell(infoTable, 1, 7, str.tostring(stopPct, "#.#") + "%", text_color=color.red, bgcolor=color.new(color.black, 80), text_size=size.small)
+
+// ===== ALERTS =====
+if canEnter
+    alert("Entered pair trade: " + tradeID, alert.freq_once_per_bar)
+
+if inPosition and not na(entrySpread) and not na(spread)
+    spreadChange = ((spread - entrySpread) / entrySpread) * 100
+    
+    if spreadChange >= targetPct
+        alert("Target hit: " + tradeID + " | Spread: " + str.tostring(spreadChange, "#.##") + "%", alert.freq_once_per_bar)
+    
+    if spreadChange <= stopPct
+        alert("Stop hit: " + tradeID + " | Spread: " + str.tostring(spreadChange, "#.##") + "%", alert.freq_once_per_bar)
+    
+    // Max hold alert
+    barsHeld = bar_index - entryBar
+    tfMinutes = timeframe.in_seconds(timeframe.period) / 60
+    daysHeld = (barsHeld * tfMinutes) / (24 * 60)
+    if daysHeld >= maxHold
+        alert("Max hold reached: " + tradeID, alert.freq_once_per_bar)
